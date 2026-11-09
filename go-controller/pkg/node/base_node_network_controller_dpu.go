@@ -5,7 +5,9 @@ package node
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -14,6 +16,9 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
+	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
+	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/cni"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
@@ -21,6 +26,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	utilerrors "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util/errors"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/vswitchd"
 )
 
 // Check if the Pod is ready so that we can add its associated DPU to br-int.
@@ -302,19 +308,50 @@ func (bnnc *BaseNodeNetworkController) delRepPort(pod *corev1.Pod, dpuCD *util.D
 	//TODO(adrianc): handle: clearPodBandwidth(pr.SandboxID), pr.deletePodConntrack()
 	podDesc := fmt.Sprintf("pod %s/%s for NAD %s", pod.Namespace, pod.Name, nadKey)
 	klog.Infof("Delete VF representor %s for %s", vfRepName, podDesc)
-	ifExists, sandbox, expectedNADKey, err := util.GetOVSPortPodInfo(vfRepName)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	release, err := ovsops.LockOVSInterfaces(ctx, bnnc.ovsClient, vfRepName)
 	if err != nil {
 		return err
 	}
-	if !ifExists {
-		klog.Infof("VF representor %s for %s is not an OVS interface, nothing to do", vfRepName, podDesc)
+	defer release()
+	iface, err := ovsops.GetOVSInterfaceFromDB(ctx, bnnc.ovsClient, vfRepName)
+	if errors.Is(err, libovsdbclient.ErrNotFound) {
 		return nil
+	}
+	if err != nil {
+		return err
+	}
+	sandbox := iface.ExternalIDs["sandbox"]
+	expectedNADKey := iface.ExternalIDs[types.NADExternalID]
+	if expectedNADKey == "" {
+		expectedNADKey = types.DefaultNetworkName
 	}
 	if sandbox != dpuCD.SandboxId {
 		return fmt.Errorf("OVS port %s was added for sandbox (%s), expecting (%s)", vfRepName, sandbox, dpuCD.SandboxId)
 	}
 	if expectedNADKey != nadKey {
 		return fmt.Errorf("OVS port %s was added for NAD key (%s), expecting (%s)", vfRepName, expectedNADKey, nadKey)
+	}
+	port, err := ovsops.GetOVSPort(bnnc.ovsClient, vfRepName)
+	if err != nil {
+		return err
+	}
+	bridge, err := ovsops.GetBridge(bnnc.ovsClient, "br-int")
+	if err != nil {
+		return err
+	}
+	if len(port.Interfaces) != 1 || port.Interfaces[0] != iface.UUID || !slices.Contains(bridge.Ports, port.UUID) {
+		return fmt.Errorf("representor %s is not a single-interface port on br-int", vfRepName)
+	}
+	zero := 0
+	guard, err := bnnc.ovsClient.Where(&vswitchd.Interface{UUID: iface.UUID}).Wait(ovsdb.WaitConditionEqual, &zero, iface, &iface.ExternalIDs)
+	if err != nil {
+		return err
+	}
+	ops, err := ovsops.DeletePortWithInterfacesOps(bnnc.ovsClient, guard, port, "br-int")
+	if err != nil {
+		return err
 	}
 	// Set link down for representor port
 	link, err := util.GetNetLinkOps().LinkByName(vfRepName)
@@ -327,8 +364,11 @@ func (bnnc *BaseNodeNetworkController) delRepPort(pod *corev1.Pod, dpuCD *util.D
 	}
 
 	// remove from br-int
-	return wait.PollUntilContextTimeout(context.Background(), 500*time.Millisecond, 60*time.Second, true, func(_ context.Context) (bool, error) {
-		if err := ovsops.DeletePortWithInterfaces(bnnc.ovsClient, "br-int", vfRepName); err != nil {
+	return wait.PollUntilContextCancel(ctx, 500*time.Millisecond, true, func(ctx context.Context) (bool, error) {
+		if _, err := ovsops.GetOVSInterfaceFromDB(ctx, bnnc.ovsClient, vfRepName); errors.Is(err, libovsdbclient.ErrNotFound) {
+			return true, nil
+		}
+		if _, err := ovsops.TransactAndCheckWithContext(ctx, bnnc.ovsClient, ops); err != nil {
 			return false, nil
 		}
 		klog.Infof("Port %s deleted from bridge br-int", vfRepName)
