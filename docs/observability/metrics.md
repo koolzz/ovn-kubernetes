@@ -79,3 +79,7 @@ This list is to help notify if there are additions, changes or removals to metri
 - Add `ovs_vswitchd_interfaces_total` and `ovs_vswitchd_interface_up_wait_seconds_total` (https://github.com/ovn-kubernetes/ovn-kubernetes/pull/3391)
 - Add `ovnkube_controller_admin_network_policies` and `ovnkube_controller_baseline_admin_network_policies` (https://github.com/ovn-kubernetes/ovn-kubernetes/pull/4239)
 - Add `ovnkube_controller_admin_network_policies_db_objects` and `ovnkube_controller_baseline_admin_network_policies_db_objects` (https://github.com/ovn-kubernetes/ovn-kubernetes/pull/4254)
+
+The `ovs_vswitchd_interface_up_wait_seconds_total` counter records the actual elapsed
+time waiting for pod OVS interfaces, including cache-notification wakeups,
+cancellation and variable polling backoff.
