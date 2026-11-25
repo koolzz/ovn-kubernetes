@@ -1,2 +1,5 @@
 # Preserve third-party license files exactly as distributed upstream.
 LICENSES/** -text
+
+# Unified diff context lines may contain a space followed by a tab.
+go-controller/hack/apimachinery-protobuf-decode.patch whitespace=-space-before-tab

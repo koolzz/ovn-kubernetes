@@ -18,6 +18,9 @@ done
 
 go -C "$ROOT" mod vendor
 
+# Remove this backport when the pinned apimachinery includes Kubernetes PR #142814.
+git -C "$ROOT/.." apply "$HERE/apimachinery-protobuf-decode.patch"
+
 CHANGES=$(git status --porcelain)
 if [ -n "$CHANGES" ] ; then
     echo "ERROR: detected go mod / sum or vendor inconsistency after 'go mod tidy; go mod vendor':"
