@@ -790,13 +790,14 @@ func (b *BridgeConfiguration) SetNetworkOfPatchPort(netName string) error {
 }
 
 // RefreshUDNPatchPorts follows patch interfaces recreated asynchronously by
-// ovn-controller. Missing or unassigned ports must not remain in generated flows
+// ovn-controller and returns each changed network's previous ofport.
+// Missing or unassigned ports must not remain in generated flows
 // because their old ofport can be reused by another interface.
-func (b *BridgeConfiguration) RefreshUDNPatchPorts() (bool, error) {
+func (b *BridgeConfiguration) RefreshUDNPatchPorts() (map[string]string, error) {
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
 
-	changed := false
+	var changed map[string]string
 	for netName, netConfig := range b.netConfig {
 		if netName == types.DefaultNetworkName {
 			continue
@@ -807,8 +808,11 @@ func (b *BridgeConfiguration) RefreshUDNPatchPorts() (bool, error) {
 		}
 		if netConfig.OfPortPatch != ofport {
 			klog.Infof("Updating patch port %s on bridge %s from ofport %q to %q", netConfig.PatchPort, b.bridgeName, netConfig.OfPortPatch, ofport)
+			if changed == nil {
+				changed = make(map[string]string)
+			}
+			changed[netName] = netConfig.OfPortPatch
 			netConfig.OfPortPatch = ofport
-			changed = true
 		}
 	}
 	return changed, nil

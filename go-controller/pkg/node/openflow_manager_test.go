@@ -16,6 +16,8 @@ import (
 	"github.com/onsi/gomega"
 	"github.com/stretchr/testify/require"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/exec"
 	fakeexec "k8s.io/utils/exec/testing"
 	"k8s.io/utils/ptr"
@@ -35,7 +37,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/vswitchd"
 )
 
-type uplinkRefreshFixture struct {
+type bridgeRefreshFixture struct {
 	ofm       *openflowManager
 	bridge    *openflowBridge
 	netInfo   util.NetInfo
@@ -45,7 +47,7 @@ type uplinkRefreshFixture struct {
 	resyncErr error
 }
 
-func newUplinkRefreshFixture(t *testing.T) *uplinkRefreshFixture {
+func newBridgeRefreshFixture(t *testing.T) *bridgeRefreshFixture {
 	t.Helper()
 	g := gomega.NewWithT(t)
 	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed(), "initialize configuration")
@@ -69,7 +71,7 @@ func newUplinkRefreshFixture(t *testing.T) *uplinkRefreshFixture {
 	})
 	g.Expect(err).NotTo(gomega.HaveOccurred(), "create OVS harness")
 	t.Cleanup(cleanup.Cleanup)
-	f := &uplinkRefreshFixture{
+	f := &bridgeRefreshFixture{
 		ips:     ovntest.MustParseIPNets("172.28.0.3/24", "fd28::3/64"),
 		resyncs: map[string]int{},
 	}
@@ -93,13 +95,20 @@ func newUplinkRefreshFixture(t *testing.T) *uplinkRefreshFixture {
 		f.ofm.staticFlowsMu.Unlock()
 		return f.resyncErr
 	}
+	return f
+}
+
+func newUplinkRefreshFixture(t *testing.T) *bridgeRefreshFixture {
+	t.Helper()
+	g := gomega.NewWithT(t)
+	f := newBridgeRefreshFixture(t)
 	f.bridge, f.netInfo, f.patchName = f.addBridge(t, "br-uplink", "blue", "eth1", f.ips)
 	g.Expect(f.ofm.updateBridgeFlowCache(nil, nil)).To(gomega.Succeed(), "initialize bridge flows")
 	f.ofm.updateBridgePMTUDFlowCache("PMTUD_test-node", []string{"172.28.0.8", "fd28::8"})
 	return f
 }
 
-func (f *uplinkRefreshFixture) addBridge(t *testing.T, bridgeName, network, physical string, ips []*net.IPNet) (*openflowBridge, util.NetInfo, string) {
+func (f *bridgeRefreshFixture) addBridge(t *testing.T, bridgeName, network, physical string, ips []*net.IPNet) (*openflowBridge, util.NetInfo, string) {
 	t.Helper()
 	g := gomega.NewWithT(t)
 	c := f.ofm.ovsClient
@@ -138,7 +147,7 @@ func (f *uplinkRefreshFixture) addBridge(t *testing.T, bridgeName, network, phys
 	return uplink, netInfo, patchName
 }
 
-func (f *uplinkRefreshFixture) changePort(t *testing.T, patchName string, ofport *int) {
+func (f *bridgeRefreshFixture) changePort(t *testing.T, patchName string, ofport *int) {
 	t.Helper()
 	g := gomega.NewWithT(t)
 	c := f.ofm.ovsClient
@@ -154,6 +163,248 @@ func (f *uplinkRefreshFixture) changePort(t *testing.T, patchName string, ofport
 		g.Expect(err).NotTo(gomega.HaveOccurred())
 		g.Expect(current.Ofport).To(gomega.Equal(ofport))
 	}, 3*time.Second, 10*time.Millisecond).Should(gomega.Succeed(), "observe the new patch ofport")
+}
+
+func newSharedRefreshFixture(t *testing.T) (*bridgeRefreshFixture, *ovntest.FakeExec) {
+	t.Helper()
+	f := newBridgeRefreshFixture(t)
+	f.bridge = f.ofm.defaultBridge
+	fexec := ovntest.NewFakeExec()
+	require.NoError(t, util.SetExec(fexec))
+	ni, err := util.ParseNADInfo(generateUplinkNAD("red", "red", "test",
+		types.Layer3Topology, "100.128.0.0/16/24,fd00:100::/48/64", types.NetworkRolePrimary, ""))
+	require.NoError(t, err)
+	f.netInfo = ni
+	v4, err := udn.AllocateV4MasqueradeIPs(3)
+	require.NoError(t, err)
+	v6, err := udn.AllocateV6MasqueradeIPs(3)
+	require.NoError(t, err)
+	require.NoError(t, f.bridge.AddNetworkConfig(ni, ovntest.MustParseIPNets("100.128.0.0/24", "fd00:100::/64"),
+		ovntest.MustParseIPNets("100.128.0.2/24", "fd00:100::2/64"), 4, 0x1001, v6, v4))
+	network := f.bridge.GetNetworkConfig(ni.GetNetworkName())
+	network.Advertised.Store(true)
+	f.patchName = network.PatchPort
+	require.NoError(t, ops.CreateOrUpdateOVSPort(f.ofm.ovsClient, "breth0", f.patchName,
+		&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(9)}))
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl mod-port breth0 9 no-flood"})
+	require.NoError(t, f.bridge.SetNetworkOfPatchPort(ni.GetNetworkName()))
+	require.NoError(t, f.ofm.updateBridgeFlowCache(nil, nil))
+	f.ofm.updateBridgePMTUDFlowCache("PMTUD_test-node", []string{"172.28.0.8", "fd28::8"})
+	return f, fexec
+}
+
+func TestSharedBridgePatchPortRecreated(t *testing.T) {
+	const ingress = "priority=300, table=0, in_port=1, ip, ip_dst=100.128.0.0/24, actions=output:"
+	for _, tc := range []struct {
+		name     string
+		periodic bool
+		reuse    bool
+	}{
+		{name: "periodic refresh with vacant old port", periodic: true},
+		{name: "requested sync with recycled old port", reuse: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, fexec := newSharedRefreshFixture(t)
+			bridge := f.bridge
+			client := f.ofm.ovsClient
+			require.Contains(t, strings.Join(bridge.getFlowsByKey("DEFAULT"), "\n"), ingress+"9")
+			// OVN can recreate a localnet patch between two syncs without
+			// removing the network from ovnkube-node's configuration.
+			require.NoError(t, ops.DeletePortWithInterfaces(client, "breth0", f.patchName))
+			if tc.reuse {
+				require.NoError(t, ops.CreateOrUpdateOVSPort(client, "breth0", "other",
+					&vswitchd.Port{}, &vswitchd.Interface{Ofport: ptr.To(9)}))
+			}
+			require.NoError(t, ops.CreateOrUpdateOVSPort(client, "breth0", f.patchName,
+				&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(10)}))
+			nets, phys, port := bridge.GetPortConfigurations()
+			require.NoError(t, checkPorts(client, nets, phys, port))
+			_, err := f.ofm.refreshBridgeFlowCache(tc.periodic)
+			require.NoError(t, err)
+			require.Equal(t, "10", bridge.GetNetworkConfig(f.netInfo.GetNetworkName()).OfPortPatch)
+			flows := strings.Join(bridge.flows(), "\n")
+			require.Contains(t, flows, ingress+"10")
+			require.Contains(t, flows, "ipv6_dst=fd00:100::/64, actions=output:10")
+			require.NotContains(t, flows, "output:9")
+			require.NotContains(t, flows, "in_port=9,")
+			require.Contains(t, flows, "in_port=2,")
+			require.Contains(t, strings.Join(bridge.getFlowsByKey("PMTUD_test-node"), "\n"), "in_port=10,")
+			fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl -O OpenFlow13 --bundle replace-flows breth0 -"})
+			fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl dump-ports-desc breth0"})
+			fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl mod-port breth0 10 no-flood"})
+			require.NoError(t, bridge.syncFlows())
+			require.True(t, fexec.CalledMatchesExpected(), fexec.ErrorDesc())
+		})
+	}
+}
+
+func TestSharedBridgePatchPortMissing(t *testing.T) {
+	f, _ := newSharedRefreshFixture(t)
+	client := f.ofm.ovsClient
+	require.NoError(t, ops.DeletePortWithInterfaces(client, "breth0", f.patchName))
+	nets, phys, port := f.bridge.GetPortConfigurations()
+	require.NoError(t, checkPorts(client, nets, phys, port))
+	changed, err := f.ofm.refreshBridgeFlowCache(true)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Nil(t, f.ofm.getActiveNetwork(f.netInfo))
+	flows := strings.Join(f.bridge.flows(), "\n")
+	require.NotContains(t, flows, "in_port=9,")
+	require.NotContains(t, flows, "output:9")
+	require.Contains(t, flows, "in_port=2,")
+
+	require.NoError(t, ops.CreateOrUpdateOVSPort(client, "breth0", f.patchName,
+		&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(12)}))
+	changed, err = f.ofm.refreshBridgeFlowCache(false)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Contains(t, strings.Join(f.bridge.flows(), "\n"), "ip_dst=100.128.0.0/24, actions=output:12")
+}
+
+func TestSharedBridgePatchPortServiceReplay(t *testing.T) {
+	f, fexec := newSharedRefreshFixture(t)
+	npw := &nodePortWatcher{ofm: f.ofm, gwBridge: f.bridge.BridgeConfiguration, ofportPhys: "1"}
+	nodePort := func(ns string, port int32) *corev1.Service {
+		return &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "web"},
+			Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Protocol: corev1.ProtocolTCP, Port: 80, NodePort: port}}},
+		}
+	}
+	tenant := nodePort("tenant", 30080)
+	other := nodePort("other", 30081)
+	external := nodePort("public", 0)
+	external.Spec.ExternalIPs = []string{"192.0.2.1"}
+	const tenantKey = "NodePort_tenant_web_tcp_30080"
+	const otherKey = "NodePort_other_web_tcp_30081"
+	const externalKey = "External_public_web_192.0.2.1_80"
+	require.NoError(t, npw.updateServiceFlowCache(tenant, f.netInfo, true, false, nil))
+	require.NoError(t, npw.updateServiceFlowCache(other, &util.DefaultNetInfo{}, true, false, nil))
+	// The default network's ARP bypass rule also outputs to the UDN patch.
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0", Output: " 9(patch): addr:00:00:00:00:00:00\n"})
+	require.NoError(t, npw.updateServiceFlowCache(external, &util.DefaultNetInfo{}, true, false, nil))
+	require.Contains(t, strings.Join(f.bridge.getFlowsByKey(externalKey), "\n"), "output:9")
+	require.Contains(t, strings.Join(f.bridge.getFlowsByKey(tenantKey), "\n"), "output:9")
+	unaffected := f.bridge.getFlowsByKey(otherKey)
+	require.NotEmpty(t, unaffected)
+	f.bridge.updateGroupCacheEntry(tenantKey, []string{"group_id=100,type=select,bucket=actions=output:9"})
+
+	var attempts int
+	replayErr := errors.New("enqueue failed")
+	f.ofm.resyncNamespaceServices = func(namespaces []string) []error {
+		require.True(t, f.ofm.staticFlowsMu.TryLock())
+		f.ofm.staticFlowsMu.Unlock()
+		require.Equal(t, []string{"public", "tenant"}, namespaces)
+		attempts++
+		if attempts == 1 {
+			return []error{replayErr}
+		}
+		return nil
+	}
+	f.changePort(t, f.patchName, ptr.To(10))
+	_, err := f.ofm.refreshBridgeFlowCache(false)
+	require.ErrorIs(t, err, replayErr)
+	require.Empty(t, f.bridge.getFlowsByKey(tenantKey))
+	require.Empty(t, f.bridge.getGroupsByKey(tenantKey))
+	require.Empty(t, f.bridge.getFlowsByKey(externalKey))
+	require.Equal(t, unaffected, f.bridge.getFlowsByKey(otherKey))
+	changed, err := f.ofm.refreshBridgeFlowCache(false)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.NoError(t, npw.updateServiceFlowCache(tenant, f.netInfo, true, false, nil))
+	changed, err = f.ofm.refreshBridgeFlowCache(true)
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.Equal(t, 2, attempts)
+	require.Contains(t, strings.Join(f.bridge.getFlowsByKey(tenantKey), "\n"), "output:10")
+	require.NoError(t, npw.updateServiceFlowCache(tenant, nil, false, false, nil))
+	require.NotContains(t, f.ofm.sharedServiceFlows, tenantKey)
+}
+
+func TestSharedBridgePatchPortRetryAfterFlowError(t *testing.T) {
+	f, _ := newSharedRefreshFixture(t)
+	f.changePort(t, f.patchName, ptr.To(10))
+	ipv6 := f.ips[1]
+	f.ips[1] = f.ips[0]
+	changed, err := f.ofm.refreshBridgeFlowCache(false)
+	require.ErrorContains(t, err, "unable to determine IPv6 physical IP")
+	require.True(t, changed)
+	flows := strings.Join(f.bridge.flows(), "\n")
+	require.NotContains(t, flows, "output:9")
+	require.Contains(t, flows, "ip_dst=100.128.0.0/24, actions=drop")
+	require.Contains(t, flows, "output:2")
+	f.ips[1] = ipv6
+	changed, err = f.ofm.refreshBridgeFlowCache(false)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Contains(t, strings.Join(f.bridge.flows(), "\n"), "ip_dst=100.128.0.0/24, actions=output:10")
+}
+
+func TestSharedBridgePatchPortExternalGateway(t *testing.T) {
+	f, fexec := newSharedRefreshFixture(t)
+	client := f.ofm.ovsClient
+	require.NoError(t, ops.CreateOrUpdateBridge(client, "breth1", vswitchd.BridgeFailModeStandalone, 1400))
+	require.NoError(t, ops.CreateOrUpdateOVSPort(client, "breth1", "eth1",
+		&vswitchd.Port{}, &vswitchd.Interface{Type: "system", Ofport: ptr.To(1)}))
+	bc, err := bridgeconfig.NewUnmanagedBridgeConfiguration(client, "breth1", "breth1", "node-a",
+		"physnet-external", f.ips, f.bridge.GetMAC(), nil)
+	require.NoError(t, err)
+	require.NoError(t, bc.AddNetworkConfig(&util.DefaultNetInfo{}, nil, nil, 1, 0, nil, nil))
+	patch := bc.GetNetworkConfig(types.DefaultNetworkName).PatchPort
+	require.NoError(t, ops.CreateOrUpdateOVSPort(client, "breth1", patch,
+		&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(2)}))
+	require.NoError(t, bc.ConfigureBridgePorts())
+	external := newOpenflowBridge(bc)
+	f.ofm.externalGatewayBridge = external
+	network := f.bridge.GetNetworkConfig(f.netInfo.GetNetworkName())
+	require.NoError(t, external.AddNetworkConfig(f.netInfo, network.NodeSubnets, network.ManagementIPs,
+		4, 0x1001, network.V6MasqIPs, network.V4MasqIPs))
+	externalNet := external.GetNetworkConfig(f.netInfo.GetNetworkName())
+	externalNet.Advertised.Store(true)
+	require.NoError(t, ops.CreateOrUpdateOVSPort(client, "breth1", externalNet.PatchPort,
+		&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(9)}))
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl mod-port breth1 9 no-flood"})
+	require.NoError(t, external.SetNetworkOfPatchPort(f.netInfo.GetNetworkName()))
+	require.NoError(t, f.ofm.updateBridgeFlowCache(nil, nil))
+	f.changePort(t, externalNet.PatchPort, ptr.To(11))
+	changed, err := f.ofm.refreshBridgeFlowCache(false)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Contains(t, strings.Join(external.flows(), "\n"), "ip_dst=100.128.0.0/24, actions=output:11")
+	require.Contains(t, strings.Join(f.bridge.flows(), "\n"), "ip_dst=100.128.0.0/24, actions=output:9")
+}
+
+func TestSharedBridgePatchPortConcurrentService(t *testing.T) {
+	f, fexec := newSharedRefreshFixture(t)
+	npw := &nodePortWatcher{ofm: f.ofm, gwBridge: f.bridge.BridgeConfiguration, ofportPhys: "1"}
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "web"},
+		Spec:       corev1.ServiceSpec{ExternalIPs: []string{"192.0.2.1"}, Ports: []corev1.ServicePort{{Protocol: corev1.ProtocolTCP, Port: 80}}},
+	}
+	// Pause between the Service's port lookup and its cache write.
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0", Action: func() error {
+		close(entered)
+		<-release
+		return nil
+	}})
+	f.ofm.resyncNamespaceServices = func([]string) []error { return nil }
+	writerDone := make(chan error, 1)
+	go func() { writerDone <- npw.updateServiceFlowCache(svc, f.netInfo, true, false, nil) }()
+	g := gomega.NewWithT(t)
+	g.Eventually(entered, 3*time.Second).Should(gomega.BeClosed())
+	f.changePort(t, f.patchName, ptr.To(10))
+	refreshDone := make(chan error, 1)
+	go func() {
+		_, err := f.ofm.refreshBridgeFlowCache(false)
+		refreshDone <- err
+	}()
+	g.Consistently(refreshDone, 100*time.Millisecond).ShouldNot(gomega.Receive())
+	unblock()
+	g.Eventually(writerDone, 3*time.Second).Should(gomega.Receive(gomega.BeNil()))
+	g.Eventually(refreshDone, 3*time.Second).Should(gomega.Receive(gomega.BeNil()))
+	require.NotContains(t, strings.Join(f.bridge.flows(), "\n"), "output:9")
 }
 
 func TestOpenFlowManagerRefreshesUplinkPatchPort(t *testing.T) {

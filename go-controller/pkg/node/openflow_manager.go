@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/klog/v2"
 
@@ -54,6 +55,13 @@ func (f *OpenflowManagerOps) RegisterUplinkCallback(fn func(string)) {
 	f.RegisterUplinkCallbackFn(fn)
 }
 
+// NodePort rules depend on the Service's network. An empty network means
+// the rule uses the bridge's port list for ARP and ND forwarding.
+type sharedServiceFlow struct {
+	network   string
+	namespace string
+}
+
 type openflowManager struct {
 	defaultBridge         *openflowBridge
 	externalGatewayBridge *openflowBridge
@@ -69,6 +77,10 @@ type openflowManager struct {
 	staticFlowHostSubnets []*net.IPNet
 	pmtudFlowIPs          map[string][]string // protected by staticFlowsMu
 	resyncServices        func(*bridgeconfig.BridgeConfiguration) error
+	sharedServiceFlows    map[string]sharedServiceFlow // protected by staticFlowsMu
+	// Only the Run loop queues and retries Service replays.
+	pendingNamespaces       sets.Set[string]
+	resyncNamespaceServices func([]string) []error
 	// localnetPortChan coalesces OVSDB events that may change whether a managed
 	// bridge has a localnet topology patch port.
 	localnetPortChan chan struct{}
@@ -488,13 +500,22 @@ func (c *openflowManager) updateExBridgeFlowCacheEntry(key string, flows []strin
 	c.externalGatewayBridge.updateFlowCacheEntry(key, flows)
 }
 
-func (c *openflowManager) updateNetworkFlowCacheEntry(nInfo util.NetInfo, key string, flows []string) {
+func (c *openflowManager) updateNetworkFlowCacheEntry(nInfo util.NetInfo, svc sharedServiceFlow, key string, flows []string) {
 	updated, _ := c.doWithUplinkBridgeForNetwork(nInfo, func(bridge *openflowBridge) error {
 		bridge.updateFlowCacheEntry(key, flows)
 		return nil
 	})
 	if updated {
+		delete(c.sharedServiceFlows, key)
 		return
+	}
+	if svc.network == types.DefaultNetworkName || len(flows) == 0 {
+		delete(c.sharedServiceFlows, key)
+	} else {
+		if c.sharedServiceFlows == nil {
+			c.sharedServiceFlows = make(map[string]sharedServiceFlow)
+		}
+		c.sharedServiceFlows[key] = svc
 	}
 	c.updateFlowCacheEntry(key, flows)
 }
@@ -511,6 +532,7 @@ func (c *openflowManager) updateNetworkGroupCacheEntry(nInfo util.NetInfo, key s
 }
 
 func (c *openflowManager) deleteNetworkFlowsByKey(key string) {
+	delete(c.sharedServiceFlows, key)
 	c.deleteFlowsByKey(key)
 	_ = c.forEachUplinkBridge(func(_ string, bridge *openflowBridge) error {
 		bridge.deleteFlowsByKey(key)
@@ -851,7 +873,7 @@ func (c *openflowManager) Run(stopChan <-chan struct{}, doneWg *sync.WaitGroup) 
 				// flows on every service update. Keep periodic checks independent
 				// of requests so a busy flow channel cannot postpone them.
 				if _, err := c.refreshBridgeFlowCache(false); err != nil {
-					klog.Errorf("Failed to recover uplink patch port flows: %v", err)
+					klog.Errorf("Failed to recover patch port flows: %v", err)
 				}
 				c.syncFlows()
 			case <-stopChan:
@@ -915,7 +937,7 @@ func (c *openflowManager) updateBridgeFlowCache(hostIPs []net.IP, hostSubnets []
 	return nil
 }
 
-// refreshBridgeFlowCache recovers changed Uplink patch ports. When
+// refreshBridgeFlowCache recovers changed UDN patch ports. When
 // refreshStaticFlows is true, it also re-renders all static flows to follow
 // localnet port membership changes. Address-driven updates share the same
 // lock so a refresh cannot overwrite newer address information.
@@ -923,6 +945,16 @@ func (c *openflowManager) updateBridgeFlowCache(hostIPs []net.IP, hostSubnets []
 func (c *openflowManager) refreshBridgeFlowCache(refreshStaticFlows bool) (bool, error) {
 	c.staticFlowsMu.Lock()
 	changed, err := c.refreshUplinkBridgeFlowCacheLocked()
+	if c.staticFlowsSet {
+		for _, bridge := range []*openflowBridge{c.defaultBridge, c.externalGatewayBridge} {
+			if bridge == nil {
+				continue
+			}
+			sharedChanged, sharedErr := c.refreshSharedBridgeFlowCacheLocked(bridge)
+			changed = changed || sharedChanged
+			err = errors.Join(err, sharedErr)
+		}
+	}
 	if err == nil && refreshStaticFlows && c.staticFlowsSet {
 		var staticChanged bool
 		staticChanged, err = c.updateBridgeFlowCacheLocked(c.staticFlowHostIPs, c.staticFlowHostSubnets)
@@ -932,6 +964,14 @@ func (c *openflowManager) refreshBridgeFlowCache(refreshStaticFlows bool) (bool,
 	// Service retry processing can update flow caches. Enqueue it without
 	// holding the static-flow or bridge locks, and retry on the next refresh
 	// if enqueueing fails after the new port numbers have already been stored.
+	if len(c.pendingNamespaces) > 0 && !c.defaultBridge.patchFlowsNeedRefresh {
+		changed = true
+		if syncErr := errors.Join(c.resyncNamespaceServices(sets.List(c.pendingNamespaces))...); syncErr != nil {
+			err = errors.Join(err, fmt.Errorf("failed to replay shared bridge services: %w", syncErr))
+		} else {
+			c.pendingNamespaces = nil
+		}
+	}
 	for bridgeName, bridge := range c.uplinkBridgeSnapshot() {
 		if !bridge.servicesNeedResync || bridge.patchFlowsNeedRefresh {
 			continue
@@ -950,6 +990,80 @@ func (c *openflowManager) refreshBridgeFlowCache(refreshStaticFlows bool) (bool,
 		bridge.servicesNeedResync = false
 	}
 	return changed, err
+}
+
+// The caller holds staticFlowsMu. The shared bridge also carries the default
+// network, so keep unrelated Service rules and groups installed during replay.
+func (c *openflowManager) refreshSharedBridgeFlowCacheLocked(bridge *openflowBridge) (bool, error) {
+	oldPorts, err := bridge.RefreshUDNPatchPorts()
+	if len(oldPorts) == 0 && !bridge.patchFlowsNeedRefresh {
+		return false, err
+	}
+
+	var flows []string
+	var flowErr error
+	if bridge == c.defaultBridge {
+		flows, flowErr = bridge.DefaultBridgeFlows(c.staticFlowHostSubnets, c.staticFlowHostIPs)
+	} else {
+		flows, flowErr = bridge.ExternalBridgeFlows(c.staticFlowHostSubnets)
+	}
+
+	bridge.syncMutex.Lock()
+	defer bridge.syncMutex.Unlock()
+	bridge.patchFlowsNeedRefresh = flowErr != nil
+	if flowErr != nil {
+		bridge.dropStalePatchFlows(oldPorts)
+		err = errors.Join(err, fmt.Errorf("failed to rebuild flows on bridge %s: %w", bridge.GetBridgeName(), flowErr))
+	} else {
+		bridge.updateStaticFlowCache(flows)
+	}
+	for key, ips := range c.pmtudFlowIPs {
+		bridge.updateFlowCacheEntry(key, bridge.PMTUDDropFlows(ips))
+	}
+	if bridge == c.defaultBridge && len(oldPorts) > 0 {
+		for key, svc := range c.sharedServiceFlows {
+			if _, changed := oldPorts[svc.network]; svc.network != "" && !changed {
+				continue
+			}
+			// Keep the dependency while a patch is absent. Its return must
+			// replay the Service even if the previous retry already expired.
+			bridge.deleteFlowsByKey(key)
+			if c.pendingNamespaces == nil {
+				c.pendingNamespaces = sets.New[string]()
+			}
+			c.pendingNamespaces.Insert(svc.namespace)
+		}
+	}
+	return true, err
+}
+
+var staticPatchPort = regexp.MustCompile(`\b(?:in_port=|output:)([0-9]+)\b`)
+
+// If the bridge cannot be rendered, keep unrelated forwarding intact until
+// the next retry. The static flow generators reference patch ports in matches
+// and explicit output actions. Explicit drops prevent traffic
+// from falling through to NORMAL or reaching a recycled ofport.
+func (b *openflowBridge) dropStalePatchFlows(oldPorts map[string]string) {
+	retired := sets.New[string]()
+	for _, port := range oldPorts {
+		if port != "" {
+			retired.Insert(port)
+		}
+	}
+	if len(retired) == 0 {
+		return
+	}
+	flows := append([]string(nil), b.getFlowsByKey("DEFAULT")...)
+	for i, flow := range flows {
+		for _, match := range staticPatchPort.FindAllStringSubmatch(flow, -1) {
+			if retired.Has(match[1]) {
+				prefix, _, _ := strings.Cut(flow, "actions=")
+				flows[i] = prefix + "actions=drop"
+				break
+			}
+		}
+	}
+	b.updateFlowCacheEntry("DEFAULT", flows)
 }
 
 // The caller must hold staticFlowsMu.
@@ -983,7 +1097,7 @@ func (c *openflowManager) refreshUplinkBridgeFlowCacheLocked() (bool, error) {
 		if err != nil {
 			failed[bridgeName] = struct{}{}
 		}
-		if portsChanged {
+		if len(portsChanged) > 0 {
 			bridge.patchFlowsNeedRefresh = true
 		}
 		if bridge.patchFlowsNeedRefresh {
@@ -1064,10 +1178,10 @@ func stringListsEqual(a, b []string) bool {
 }
 
 func checkPorts(ovsClient libovsdbclient.Client, netConfigs []*bridgeconfig.BridgeUDNConfiguration, physIntf, ofPortPhys string) error {
-	// it could be that the ovn-controller recreated the patch between the host OVS bridge and
-	// the integration bridge, as a result the ofport number changed for that patch interface
+	// A missing UDN patch must reach RefreshUDNPatchPorts so it can
+	// withdraw stale rules. The default network still requires a restart.
 	for _, netConfig := range netConfigs {
-		if netConfig.OfPortPatch == "" {
+		if !netConfig.IsDefaultNetwork() || netConfig.OfPortPatch == "" {
 			continue
 		}
 		curOfportPatch, err := ovsops.GetOVSInterfaceOfPort(ovsClient, netConfig.PatchPort, true)
@@ -1075,13 +1189,9 @@ func checkPorts(ovsClient libovsdbclient.Client, netConfigs []*bridgeconfig.Brid
 			return fmt.Errorf("failed to get ofport of %s: %w", netConfig.PatchPort, err)
 		}
 		if netConfig.OfPortPatch != curOfportPatch {
-			if netConfig.IsDefaultNetwork() {
-				klog.Errorf("Fatal error: patch port %s ofport changed from %s to %s",
-					netConfig.PatchPort, netConfig.OfPortPatch, curOfportPatch)
-				os.Exit(1)
-			} else {
-				klog.Warningf("UDN patch port %s changed for existing network from %v to %v. Expecting bridge config update.", netConfig.PatchPort, netConfig.OfPortPatch, curOfportPatch)
-			}
+			klog.Errorf("Fatal error: patch port %s ofport changed from %s to %s",
+				netConfig.PatchPort, netConfig.OfPortPatch, curOfportPatch)
+			os.Exit(1)
 		}
 	}
 	return checkPhysicalPort(ovsClient, physIntf, ofPortPhys)

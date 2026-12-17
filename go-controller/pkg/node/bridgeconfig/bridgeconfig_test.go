@@ -671,7 +671,7 @@ func TestRefreshUDNPatchPortsWaitsForTargetBridge(t *testing.T) {
 
 	changed, err := bridge.RefreshUDNPatchPorts()
 	g.Expect(err).NotTo(gomega.HaveOccurred(), "a port on the old bridge is temporarily unassigned")
-	g.Expect(changed).To(gomega.BeTrue(), "discard the old bridge's cached ofport")
+	g.Expect(changed).To(gomega.Equal(map[string]string{"blue": "3", "green": ""}), "discard the old bridge's cached ofport")
 	g.Expect(netConfig.OfPortPatch).To(gomega.BeEmpty(), "do not use an ofport from another bridge")
 	g.Expect(bridge.netConfig["green"].OfPortPatch).To(gomega.Equal("8"), "continue refreshing other networks")
 
@@ -681,7 +681,7 @@ func TestRefreshUDNPatchPortsWaitsForTargetBridge(t *testing.T) {
 		To(gomega.Succeed(), "recreate the patch on its target bridge")
 	changed, err = bridge.RefreshUDNPatchPorts()
 	g.Expect(err).NotTo(gomega.HaveOccurred(), "refresh the moved port")
-	g.Expect(changed).To(gomega.BeTrue(), "recover the moved network")
+	g.Expect(changed).To(gomega.Equal(map[string]string{"blue": ""}), "recover the moved network")
 	g.Expect(netConfig.OfPortPatch).To(gomega.Equal("2"), "use the target bridge's ofport")
 }
 
@@ -742,7 +742,7 @@ func TestRefreshUDNPatchPortsRejectsReplacedInterface(t *testing.T) {
 	}}
 	changed, err := bridge.RefreshUDNPatchPorts()
 	g.Expect(err).NotTo(gomega.HaveOccurred(), "interface replacement is transient")
-	g.Expect(changed).To(gomega.BeTrue(), "retire the replaced interface's ofport")
+	g.Expect(changed).To(gomega.Equal(map[string]string{"blue": "3"}), "retire the replaced interface's ofport")
 	g.Expect(netConfig.OfPortPatch).To(gomega.BeEmpty(), "do not combine old interface with new port membership")
 	_, err = bridge.RefreshUDNPatchPorts()
 	g.Expect(err).NotTo(gomega.HaveOccurred(), "retry after replacement")

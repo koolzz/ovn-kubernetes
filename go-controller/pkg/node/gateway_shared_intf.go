@@ -268,6 +268,11 @@ func (npw *nodePortWatcher) updateServiceFlowCache(service *corev1.Service, netI
 		return nil
 	}
 
+	// Keep the patch-port snapshot and the resulting Service rules together.
+	// Otherwise a writer can publish the old ofport after recovery finishes.
+	npw.ofm.staticFlowsMu.Lock()
+	defer npw.ofm.staticFlowsMu.Unlock()
+
 	var netConfig *bridgeconfig.BridgeUDNConfiguration
 	var actions string
 	ofPortPhys := npw.ofportPhys
@@ -318,6 +323,7 @@ func (npw *nodePortWatcher) updateServiceFlowCache(service *corev1.Service, netI
 					npw.ofm.deleteNetworkFlowsByKey(key)
 					continue
 				}
+				dependency := sharedServiceFlow{namespace: service.Namespace, network: netInfo.GetNetworkName()}
 				cookie, err = svcToCookie(service.Namespace, service.Name, flowProtocol, svcPort.NodePort)
 				if err != nil {
 					klog.Warningf("Unable to generate cookie for nodePort svc: %s, %s, %s, %d, error: %v",
@@ -355,14 +361,14 @@ func (npw *nodePortWatcher) updateServiceFlowCache(service *corev1.Service, netI
 						fmt.Sprintf("in_port=%s, %s, tp_dst=%d", ofPortPhys, flowProtocol, svcPort.NodePort),
 						gatewayAddress, lbe, nodeIPs, ofPortPhys)
 					if len(nodeportFlows) > 0 {
-						npw.ofm.updateNetworkFlowCacheEntry(netInfo, key, nodeportFlows)
+						npw.ofm.updateNetworkFlowCacheEntry(netInfo, dependency, key, nodeportFlows)
 						npw.ofm.updateNetworkGroupCacheEntry(netInfo, key, nodeportGroups)
 						continue
 					}
 				}
 				if config.Gateway.Mode == config.GatewayModeShared {
 					// case2 (see function description for details)
-					npw.ofm.updateNetworkFlowCacheEntry(netInfo, key, []string{
+					npw.ofm.updateNetworkFlowCacheEntry(netInfo, dependency, key, []string{
 						// table=0, matches on service traffic towards nodePort and sends it to OVN pipeline
 						fmt.Sprintf("cookie=%s, priority=110, in_port=%s, %s, tp_dst=%d, "+
 							"actions=%s",
@@ -375,7 +381,7 @@ func (npw *nodePortWatcher) updateServiceFlowCache(service *corev1.Service, netI
 				} else {
 					// LGW uses its default host path when this IP family has no
 					// local host backend. Remove any previous direct-host rule.
-					npw.ofm.updateNetworkFlowCacheEntry(netInfo, key, nil)
+					npw.ofm.updateNetworkFlowCacheEntry(netInfo, dependency, key, nil)
 					npw.ofm.updateNetworkGroupCacheEntry(netInfo, key, nil)
 				}
 			}
@@ -602,7 +608,7 @@ func (npw *nodePortWatcher) createLbAndExternalSvcFlows(service *corev1.Service,
 		} else if !hasHostNetworkFlows {
 			npw.ofm.updateNetworkGroupCacheEntry(netInfo, key, nil)
 		}
-		npw.ofm.updateNetworkFlowCacheEntry(netInfo, key, externalIPFlows)
+		npw.ofm.updateNetworkFlowCacheEntry(netInfo, sharedServiceFlow{namespace: service.Namespace}, key, externalIPFlows)
 	}
 
 	return utilerrors.Join(errors...)
@@ -1780,6 +1786,7 @@ func newGateway(
 		if err != nil {
 			return fmt.Errorf("failed to create gateway OpenFlow manager: %w", err)
 		}
+		gw.openflowManager.resyncNamespaceServices = gw.resyncNamespaceServices
 		gw.openflowManager.resyncServices = func(bridge *bridgeconfig.BridgeConfiguration) error {
 			var namespaces []string
 			if err := networkManager.DoWithLock(func(netInfo util.NetInfo) error {
